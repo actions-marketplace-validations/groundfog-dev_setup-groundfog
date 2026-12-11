@@ -1,0 +1,4 @@
+name: setup-groundfog
+paths-ignore:
+  - dist
+  - stubs

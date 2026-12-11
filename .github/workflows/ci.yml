@@ -1,0 +1,189 @@
+name: ci
+# Unit tests and the committed dist/, the action end to end against
+# groundfog built from the head of groundfog-dev/groundfog, and against the
+# real latest release once there is a groundfog one. ci-ok is the required
+# check.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Every commit of a pull request needs a Signed-off-by line from its
+  # author (DCO), except the dependency bots'. Not on push: main gets
+  # GitHub's squash merge.
+  dco:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$REPO/pulls/$PR/commits" | jq -s 'add' > commits.json
+          bad=$(jq -r '.[]
+            | select((.author.login // "") | IN("renovate[bot]", "dependabot[bot]", "github-actions[bot]") | not)
+            | . as $c
+            | ("Signed-off-by: " + $c.commit.author.name + " <" + $c.commit.author.email + ">") as $want
+            | select($c.commit.message | split("\n") | map(rtrimstr("\r")) | index($want) | not)
+            | "\($c.sha[0:7]) \($c.commit.message | split("\n")[0]): no \($want)"' commits.json)
+          if [ -n "$bad" ]; then
+            while IFS= read -r line; do echo "::error::$line"; done <<<"$bad"
+            echo "Every commit needs a Signed-off-by line from its author, as git commit -s writes it."
+            exit 1
+          fi
+
+  unit:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Unit tests; dist/ matches the sources
+        run: |
+          npm ci
+          npm test
+          npm run build
+          git diff --exit-code dist/ || { echo "::error::dist/ is stale: run npm run build and commit it"; exit 1; }
+
+  # FR-CI-001/002: the action with groundfog built from the head of the
+  # emulator's main branch, served as release v0.0.0-selftest.
+  selftest:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read # the post step reads the job's result
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: groundfog-dev/groundfog
+          path: groundfog
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: groundfog/go.mod
+          cache-dependency-path: groundfog/go.sum
+      - name: Serve groundfog's head as a release
+        working-directory: groundfog
+        run: |
+          rel="$RUNNER_TEMP/rel/v0.0.0-selftest"
+          mkdir -p "$rel"
+          CGO_ENABLED=0 go build -trimpath -ldflags '-X groundfog.dev/internal/instance.Version=v0.0.0-selftest' \
+            -o "$rel/groundfog-linux-$(go env GOARCH)" ./cmd/groundfog
+          (cd "$rel" && sha256sum groundfog-* > SHA256SUMS)
+          nohup python3 -m http.server 8765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/rel" >/dev/null 2>&1 &
+      - uses: ./
+        id: emu
+        with:
+          version: v0.0.0-selftest
+          download-url: http://127.0.0.1:8765
+          verify-signature: false # the local mirror has no Sigstore bundle
+          cache: false
+          services: gcs,pubsub,sql
+          seed: test/seed.yaml
+          config: test/groundfog.yaml
+          diagnostics: always
+          artifact-name: groundfog-selftest-${{ runner.arch }}
+      - name: Environment, seed and config reach the instance
+        run: test/check.sh
+        env:
+          EXPECT_BIN: ${{ steps.emu.outputs.bin }}
+      - name: Outputs
+        run: |
+          test "${{ steps.emu.outputs.version }}" = v0.0.0-selftest
+          test -n "${{ steps.emu.outputs.gateway }}"
+      # A second instance from a local binary. Its post step must find this
+      # job successful and upload nothing (checked by selftest-artifacts).
+      - uses: ./
+        with:
+          binary: ${{ steps.emu.outputs.bin }}
+          instance: second
+          cache: false
+          services: pubsub
+          artifact-name: groundfog-selftest-second-${{ runner.arch }}
+      - run: test "$GROUNDFOG_INSTANCE" = second && groundfog status | grep -q 'instance second'
+      # NFR-SEC-005: the real latest release, with signature verification
+      # on. The action installs groundfog releases only, so this is skipped
+      # while the latest release is still gcpemu's v0.19.2.
+      - name: Is the latest release a groundfog one
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view --repo groundfog-dev/groundfog --json assets --jq '.assets[].name' | grep -q '^groundfog-'; then
+            echo "groundfog=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::the latest release has no groundfog binaries; skipping the real-release check"
+            echo "groundfog=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: ./
+        if: steps.latest.outputs.groundfog == 'true'
+        id: release
+        with:
+          version: latest
+          instance: release
+          services: pubsub
+          artifact-name: groundfog-selftest-release-${{ runner.arch }}
+      - if: steps.latest.outputs.groundfog == 'true'
+        run: test -n "${{ steps.release.outputs.version }}" && test "$GROUNDFOG_INSTANCE" = release
+
+  selftest-artifacts:
+    needs: selftest
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: groundfog-selftest-*
+          path: diag
+      - name: Diagnostics of the first instance only
+        run: |
+          ls -R diag
+          for arch in X64 ARM64; do
+            d=diag/groundfog-selftest-$arch
+            for f in groundfog.log requests.json resources.json containers.json info.json status.txt; do
+              test -s "$d/$f" || { echo "::error::$d/$f is missing"; exit 1; }
+            done
+            ls "$d"/containers/*.log
+            grep -q selftest-bucket "$d/resources.json"
+            test ! -e "diag/groundfog-selftest-second-$arch" || { echo "::error::a successful job uploaded diagnostics"; exit 1; }
+          done
+
+  ci-ok:
+    if: always()
+    needs: [dco, unit, selftest, selftest-artifacts]
+    runs-on: ubuntu-26.04
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          bad=$(jq -r 'to_entries[] | select(.key != "dco") | select(.value.result != "success") | "\(.key): \(.value.result)"' <<<"$NEEDS")
+          test -z "$bad" || { echo "::error::$bad"; exit 1; }
+          want=skipped
+          test "$EVENT" = pull_request && want=success
+          got=$(jq -r .dco.result <<<"$NEEDS")
+          test "$got" = "$want" || { echo "::error::dco: want $want, got $got"; exit 1; }

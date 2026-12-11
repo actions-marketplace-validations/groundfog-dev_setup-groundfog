@@ -1,0 +1,39 @@
+name: release
+# A vX.Y.Z tag publishes a GitHub release of the action and moves its major
+# tag (vX), which `uses: groundfog-dev/setup-groundfog@vX` resolves. dist/
+# must match the sources at the tag, as the runner executes it as committed.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: dist/ matches the sources
+        run: |
+          npm ci
+          npm test
+          npm run build
+          git diff --exit-code dist/ || { echo "::error::dist/ at $GITHUB_REF_NAME is stale"; exit 1; }
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=()
+          case "$GITHUB_REF_NAME" in *-*) pre=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${pre[@]}"
+      - name: Move the major tag
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          major="${GITHUB_REF_NAME%%.*}"
+          git tag -f "$major" "$GITHUB_REF_NAME^{commit}"
+          git push -f origin "refs/tags/$major"

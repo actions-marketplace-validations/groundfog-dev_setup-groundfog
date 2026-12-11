@@ -1,0 +1,23 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "As groundfog-dev/groundfog: Actions pinned by commit SHA (ADR 0096), a weekly lockfile refresh (ADR 0094). After an npm update, dist/ must be rebuilt: CI fails until it is.",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "timezone": "America/New_York",
+  "schedule": ["* 0-11 * * 1"],
+  "prConcurrentLimit": 5,
+  "dependencyDashboard": true,
+  "automerge": false,
+  "semanticCommits": "enabled",
+  "enabledManagers": ["npm", "github-actions"],
+  "ignorePaths": ["**/node_modules/**", "stubs/**"],
+  "vulnerabilityAlerts": {
+    "schedule": ["at any time"],
+    "dependencyDashboardApproval": false,
+    "prCreation": "immediate",
+    "labels": ["security"]
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["* 0-11 * * 1"]
+  }
+}
